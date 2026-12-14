@@ -28,6 +28,7 @@ use crate::{
     config::CrawlMode,
     engine::Engine,
     mirror::{Capacity, Mirror},
+    notify::{FailureReporter, OpenFailure},
     path::{IcPath, is_valid_name},
     policy::SyncPolicy,
     reader::{DEFAULT_PREVIEW_MAX_BYTES, Reader, Requester},
@@ -85,6 +86,8 @@ pub struct FsCore {
     /// `None` while there is no iCloud session: the cache is served read-only.
     engine: Option<Engine>,
     options: FsOptions,
+    /// Tells a person why the file they opened could not be downloaded.
+    failures: Option<FailureReporter>,
 }
 
 impl std::fmt::Debug for FsCore {
@@ -118,7 +121,20 @@ impl FsCore {
         engine: Option<Engine>,
         options: FsOptions,
     ) -> Self {
-        Self { mirror, state, policy, engine, options }
+        Self { mirror, state, policy, engine, options, failures: None }
+    }
+
+    /// Report downloads that fail for a person through `reporter`.
+    #[must_use]
+    pub fn with_failure_reporter(mut self, reporter: FailureReporter) -> Self {
+        self.failures = Some(reporter);
+        self
+    }
+
+    fn report_failure(&self, path: &IcPath, failure: OpenFailure) {
+        if let Some(failures) = &self.failures {
+            failures.report(path, failure);
+        }
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -168,7 +184,7 @@ impl FsCore {
 
     fn list_if_lazy(&self, path: &IcPath) {
         if let Some(engine) = self.lazy_listing()
-            && let Err(err) = engine.list_directory(path, false)
+            && let Err(err) = engine.open_directory(path)
         {
             // Never fail a lookup because of the network: what is already
             // in the mirror is still shown.
@@ -236,7 +252,7 @@ impl FsCore {
             return Err(Errno::NOENT);
         }
         if let Some(engine) = self.lazy_listing()
-            && let Err(err) = engine.list_directory(path, false)
+            && let Err(err) = engine.open_directory(path)
         {
             tracing::warn!("could not list {path}: {err}");
             // A folder listed before is still worth showing as it was. One that
@@ -245,6 +261,9 @@ impl FsCore {
             if self.state.folder_listed_at(path).ok().flatten().is_none() {
                 return Err(Errno::IO);
             }
+        }
+        if let Some(engine) = self.lazy_listing() {
+            engine.note_folder_opened(path);
         }
         if !self.mirror.exists(path) {
             return Err(Errno::NOENT);
@@ -271,11 +290,32 @@ impl FsCore {
     /// [`open`](Self::open) on behalf of `who`, which decides whether a file
     /// that is not local may be downloaded for it.
     pub fn open_as(&self, path: &IcPath, for_write: bool, who: &dyn Requester) -> FsResult<()> {
+        self.open_as_with_truncate(path, for_write, false, who)
+    }
+
+    /// Like [`open_as`](Self::open_as), skipping the download of an existing
+    /// placeholder when `truncate` (`O_TRUNC`) is set for a write open, since
+    /// the caller is about to replace all of its bytes anyway.
+    pub fn open_as_with_truncate(
+        &self,
+        path: &IcPath,
+        for_write: bool,
+        truncate: bool,
+        who: &dyn Requester,
+    ) -> FsResult<()> {
         if Mirror::is_reserved(path) {
             return Err(Errno::NOENT);
         }
         if for_write {
             self.check_mutation("open", &[path])?;
+        }
+        // A file can be opened without its folder being browsed (recent files,
+        // a typed path), and that folder may no longer be refreshed in the
+        // background: bring it up to date first.
+        if let Some(engine) = self.lazy_listing() {
+            let parent = path.parent();
+            self.list_if_lazy(&parent);
+            engine.note_folder_opened(&parent);
         }
         let Some(entry) = self.live_entry("open", path)? else {
             return Err(Errno::NOENT);
@@ -283,7 +323,18 @@ impl FsCore {
         if entry.is_directory() {
             return Err(Errno::ISDIR);
         }
+        if for_write && truncate && !entry.hydrated {
+            self.mirror.truncate(path, 0).map_err(|e| log_io("open", path, &e))?;
+            self.record_content_change("open", path, true)?;
+            return Ok(());
+        }
         self.ensure_content(path, &entry, who)
+    }
+
+    /// The path in the local mirror, for callers that hold an open backing file
+    /// handle once [`open_as_with_truncate`](Self::open_as_with_truncate) succeeds.
+    pub fn mirror_path(&self, path: &IcPath) -> std::path::PathBuf {
+        self.mirror.local_path(path)
     }
 
     /// Make sure a file's bytes are in the mirror before they are read or
@@ -293,10 +344,11 @@ impl FsCore {
     /// `EACCES` (a thumbnailer is let through for small files), so browsing a
     /// folder never turns into downloading it.
     fn ensure_content(&self, path: &IcPath, entry: &Entry, who: &dyn Requester) -> FsResult<()> {
-        if entry.hydrated || entry.remote_drivewsid.is_none() {
+        if (entry.hydrated && self.mirror.exists(path)) || entry.remote_drivewsid.is_none() {
             return Ok(());
         }
-        match who.reader() {
+        let reader = who.reader();
+        match reader {
             Reader::Person => {}
             Reader::Preview if entry.size <= self.options.preview_max_bytes => {}
             other => {
@@ -309,18 +361,27 @@ impl FsCore {
                 return Err(Errno::ACCESS);
             }
         }
+        let person = reader == Reader::Person;
         let Some(engine) = &self.engine else {
             tracing::warn!("{path} is not downloaded and there is no iCloud session; run `icloudctl auth`");
+            if person {
+                self.report_failure(path, OpenFailure::SignInNeeded);
+            }
             return Err(Errno::IO);
         };
         if !self.policy.allows(path) {
             return Err(Errno::ACCESS);
         }
         engine.hydrate(path).map_err(|e| {
-            if e.is_auth() {
-                tracing::error!("cannot download {path}: {e}. Run `icloudctl auth`, then `icloudctl restart`.");
+            let failure = if e.is_auth() {
+                tracing::error!("cannot download {path}: {e}. Run `icloudctl auth` to sign in again.");
+                OpenFailure::SignInNeeded
             } else {
                 tracing::error!("cannot download {path}: {e}");
+                OpenFailure::Unreachable
+            };
+            if person {
+                self.report_failure(path, failure);
             }
             Errno::IO
         })
@@ -421,7 +482,11 @@ impl FsCore {
             if entry.is_directory() {
                 return Err(Errno::ISDIR);
             }
-            self.ensure_content(path, entry, &Reader::Person)?;
+            // Truncating to 0 discards all existing bytes; no need to download
+            // an unhydrated placeholder from iCloud first.
+            if len > 0 {
+                self.ensure_content(path, entry, &Reader::Person)?;
+            }
         }
         self.mirror.truncate(path, len).map_err(|e| log_io("truncate", path, &e))?;
         self.record_content_change("truncate", path, entry.is_some())
@@ -646,6 +711,26 @@ mod tests {
     // ---- lookup and listing -----------------------------------------------------
 
     #[test]
+    fn a_folder_listed_before_is_shown_at_once_and_listed_again_behind() {
+        let rig = Rig::with(
+            SyncPolicy::unrestricted(),
+            FsOptions::default(),
+            EngineConfig { auto_sync: false, refresh_interval: std::time::Duration::ZERO, ..EngineConfig::default() },
+        );
+        rig.drive.add_file("/", "old.txt", b"old", 1);
+        assert_eq!(rig.names("/"), ["old.txt"]);
+
+        rig.drive.add_file("/", "new.txt", b"new", 2);
+        // What is already known, without waiting for iCloud.
+        assert_eq!(rig.names("/"), ["old.txt"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rig.names("/") != ["new.txt", "old.txt"] {
+            assert!(std::time::Instant::now() < deadline, "never listed again");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
     fn the_root_always_exists_and_is_a_directory() {
         let rig = Rig::new();
         let attr = rig.fs.getattr(&IcPath::root()).unwrap();
@@ -692,9 +777,27 @@ mod tests {
             EngineConfig { crawl_mode: CrawlMode::Full, auto_sync: false, ..EngineConfig::default() },
         );
         rig.drive.add_file("/", "f", b"x", 1);
-        assert!(rig.fs.readdir(&IcPath::root()).unwrap().is_empty());
+        assert_eq!(rig.fs.readdir(&IcPath::root()).unwrap(), [] as [DirItem; 0]);
         assert_eq!(rig.fs.getattr(&p("/f")).unwrap_err(), Errno::NOENT);
         assert_eq!(rig.drive.calls().len(), 0);
+    }
+
+    #[test]
+    fn browsing_a_folder_or_opening_a_file_keeps_that_folder_refreshed() {
+        let rig = Rig::seeded();
+        let state = rig.engine.state();
+        let candidates = || state.list_refresh_candidates(0, 3600).unwrap();
+        rig.names("/");
+        rig.engine.list_directory(&p("/Docs"), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(candidates(), [IcPath::root()], "listed is not the same as opened");
+
+        rig.names("/Docs");
+        assert!(candidates().contains(&p("/Docs")));
+
+        state.mark_folder_opened_at(&p("/Docs"), 0).unwrap();
+        rig.fs.open(&p("/Docs/a.txt"), false).unwrap();
+        assert!(candidates().contains(&p("/Docs")));
     }
 
     #[test]
@@ -762,7 +865,7 @@ mod tests {
     fn the_indexer_marker_is_invisible() {
         let rig = Rig::new();
         assert_eq!(rig.fs.getattr(&p("/.trackerignore")).unwrap_err(), Errno::NOENT);
-        assert!(rig.names("/").is_empty());
+        assert_eq!(rig.names("/"), [] as [String; 0]);
         assert_eq!(rig.fs.create(&p("/.trackerignore"), 0o644).unwrap_err(), Errno::ACCESS);
         assert_eq!(rig.fs.open(&p("/.trackerignore"), false).unwrap_err(), Errno::NOENT);
     }
@@ -840,6 +943,36 @@ mod tests {
         let rig = rig_with_previews(0);
         assert_eq!(rig.fs.read_as(&p("/big.bin"), 0, 3, &Reader::Person).unwrap(), [7, 7, 7]);
         assert_eq!(rig.fs.read(&p("/small.txt"), 0, 3).unwrap(), b"012");
+    }
+
+    #[derive(Clone, Default)]
+    struct Told(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::notify::Notifier for Told {
+        fn notify(&self, title: &str, body: &str) {
+            self.0.lock().unwrap().push(format!("{title}: {body}"));
+        }
+        fn offer_sign_in(&self, file_name: &str) {
+            self.0.lock().unwrap().push(format!("offer to sign in: {file_name}"));
+        }
+    }
+
+    #[test]
+    fn a_person_whose_file_cannot_be_downloaded_is_told_why_and_a_thumbnailer_is_not() {
+        use icloud_api::memory::Outage;
+
+        let mut rig = rig_with_previews(1000);
+        let told = Told::default();
+        rig.fs.failures = Some(FailureReporter::new(told.clone()));
+        rig.drive.set_outage(Some(Outage::SessionExpired));
+
+        assert_eq!(rig.fs.read_as(&p("/small.txt"), 0, 4, &Reader::Preview).unwrap_err(), Errno::IO);
+        assert!(told.0.lock().unwrap().is_empty(), "nobody asked a thumbnailer to download anything");
+
+        assert_eq!(rig.fs.open_as(&p("/big.bin"), false, &Reader::Person).unwrap_err(), Errno::IO);
+        let told = told.0.lock().unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0], "offer to sign in: big.bin");
     }
 
     #[test]
@@ -1337,5 +1470,22 @@ mod tests {
         assert_eq!(rig.drive.contents("/Projects/top.txt").unwrap(), b"top content");
         assert!(!rig.drive.exists("/top.txt") && !rig.drive.exists("/Empty"));
         assert!(rig.engine.state().list_dirty_entries().unwrap().is_empty(), "everything is in sync");
+    }
+
+    #[test]
+    fn truncate_to_zero_and_open_trunc_do_not_download_unhydrated_placeholders() {
+        let rig = Rig::seeded();
+        rig.names("/");
+        rig.names("/Docs");
+
+        rig.fs.truncate(&p("/top.txt"), 0).unwrap();
+        assert_eq!(rig.drive.calls_matching("open:"), 0, "truncating to 0 must not download the old file");
+        assert!(rig.entry("/top.txt").unwrap().hydrated);
+        assert!(rig.entry("/top.txt").unwrap().dirty);
+
+        rig.fs.open_as_with_truncate(&p("/Docs/a.txt"), true, true, &Reader::Person).unwrap();
+        assert_eq!(rig.drive.calls_matching("open:"), 0, "O_TRUNC open must not download the old file");
+        assert!(rig.entry("/Docs/a.txt").unwrap().hydrated);
+        assert!(rig.entry("/Docs/a.txt").unwrap().dirty);
     }
 }

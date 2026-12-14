@@ -1,4 +1,5 @@
-//! Sign-in through a browser (`icloudctl auth --from-browser`, the installer):
+//! Sign-in through a browser (`icloudctl auth`, the installer, the
+//! notification of an expired session):
 //! the person signs in on icloud.com in a real browser window.
 //!
 //! The Apple ID, the password and the verification code are typed into
@@ -7,10 +8,15 @@
 //! (`Client::adopt_browser_session`). The Apple ID comes from Apple's answer.
 //!
 //! Apple keeps its cookies `HttpOnly`, so they cannot be read from a page. A
-//! Chromium-family browser is therefore started with a throw-away profile and
+//! Chromium-family browser is therefore started with a profile of its own and
 //! a debugging port on `127.0.0.1` that it picks itself; the cookies are read
-//! from that profile only and the profile is deleted afterwards. Nothing from
-//! the person's own browser profile is touched.
+//! from that profile only. Nothing from the person's own browser profile is
+//! touched.
+//!
+//! With `keep_browser_profile` (the default) that profile stays, private, in
+//! the configuration directory: icloud.com remembers the browser, and when the
+//! session has lapsed [`renew_silently`] opens it without a window to get a new
+//! one. Without it the profile is thrown away after each sign-in.
 
 use std::{
     fs,
@@ -37,7 +43,7 @@ const TRUST_COOKIE: &str = "X-APPLE-WEBAUTH-HSA-TRUST";
 /// Set together when the sign-in is complete (`accountLogin`).
 const SESSION_COOKIE: &str = "X-APPLE-WEBAUTH-TOKEN";
 const USER_COOKIE: &str = "X-APPLE-WEBAUTH-USER";
-const START_URL: &str = "https://www.icloud.com/";
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Chromium-based browsers, by the names their packages put on `PATH`.
 const BROWSERS: &[&str] = &[
     "chromium",
@@ -81,13 +87,24 @@ fn is_chromium_based(binary: &Path) -> bool {
     ["chrom", "brave", "edge", "vivaldi", "opera"].iter().any(|family| name.contains(family))
 }
 
-/// A browser window open on icloud.com, with a throw-away profile. Dropping it
-/// closes the browser and deletes the profile.
+/// The directory, under the configuration directory, of the kept profile.
+const PROFILE_DIR: &str = "browser-profile";
+/// How long the browser without a window gets to come back signed in.
+pub const SILENT_TIMEOUT: Duration = Duration::from_secs(45);
+/// A silent renewal that has just worked is not repeated: if the session is
+/// refused again so soon, only the person can help.
+const SILENT_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+const SILENT_MARKER: &str = "silent-renewal";
+/// How long the browser gets to close by itself, writing its cookies.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A browser open on icloud.com. Dropping it closes the browser, and deletes
+/// the profile if it is a throw-away one.
 #[derive(Debug)]
 pub struct BrowserSignIn {
     // Field order matters: the browser must stop before its profile goes.
     _process: BrowserProcess,
-    _profile: tempfile::TempDir,
+    _profile: Option<tempfile::TempDir>,
     ws_url: String,
 }
 
@@ -95,9 +112,25 @@ impl BrowserSignIn {
     /// Open icloud.com in `browser`.
     pub fn start(browser: &Path) -> Result<Self> {
         let profile = tempfile::Builder::new().prefix("icloud-linux-browser-").tempdir()?;
-        let mut process = BrowserProcess(spawn(browser, profile.path())?);
-        let ws_url = debugging_endpoint(profile.path(), &mut process.0)?;
-        Ok(Self { _process: process, _profile: profile, ws_url })
+        let path = profile.path().to_owned();
+        Self::launch(browser, &path, Some(profile), Mode::Window { kept: false })
+    }
+
+    /// Open icloud.com with the profile in `dir`, which stays afterwards.
+    fn start_kept(browser: &Path, dir: &Path, mode: Mode) -> Result<Self> {
+        setup::ensure_private_dir(dir)?;
+        // Left by the previous run: it would be read before the new one is written.
+        match fs::remove_file(dir.join("DevToolsActivePort")) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
+        }
+        Self::launch(browser, dir, None, mode)
+    }
+
+    fn launch(browser: &Path, dir: &Path, temp: Option<tempfile::TempDir>, mode: Mode) -> Result<Self> {
+        let mut process = BrowserProcess(spawn(browser, dir, mode)?);
+        let ws_url = debugging_endpoint(dir, &mut process.0)?;
+        Ok(Self { _process: process, _profile: temp, ws_url })
     }
 
     /// Wait for the person to sign in and trust the browser; returns the
@@ -105,45 +138,121 @@ impl BrowserSignIn {
     pub fn wait_for_session(&self, timeout: Duration) -> Result<Vec<BrowserCookie>> {
         wait_for_cookie(&self.ws_url, timeout)
     }
+
+    /// Wait until the browser has Apple cookies that `accept` confirms as a
+    /// verified session. Keeping the browser open during validation means a
+    /// sign-in that is still on the 2FA or "Trust this browser?" screen is
+    /// never interrupted prematurely.
+    fn wait_for_accepted_session<T>(
+        &self,
+        timeout: Duration,
+        accept: impl FnMut(&[BrowserCookie]) -> std::result::Result<T, Option<Error>>,
+    ) -> Result<T> {
+        wait_for_cookie_matching(&self.ws_url, timeout, accept)
+    }
 }
 
 /// The whole browser sign-in: open icloud.com, wait for the person to sign in,
 /// have Apple confirm the session, then save it and the Apple ID it belongs
 /// to in the configuration under `layout` (which must exist: `init` first).
 ///
-/// `opened` is called once the window is up, before the long wait. Any stored
-/// password is dropped: it would belong to a sign-in this one replaces.
+/// `opened` is called once the window is up, before the long wait.
 pub fn sign_in_and_save(layout: &Layout, opened: &mut dyn FnMut()) -> Result<AccountInfo> {
     let config = Config::load(&layout.config_file(), layout)?;
     let path = require_browser()?;
-    let window = BrowserSignIn::start(&path)?;
+    let window = if config.keep_browser_profile {
+        BrowserSignIn::start_kept(&path, &layout.config_dir.join(PROFILE_DIR), Mode::Window { kept: true })?
+    } else {
+        BrowserSignIn::start(&path)?
+    };
     opened();
-    let cookies = window.wait_for_session(SIGN_IN_TIMEOUT)?;
-    drop(window); // close the browser before talking to Apple
+    let client = accepted_by_apple(&window, SIGN_IN_TIMEOUT)?;
+    drop(window);
 
-    // The Apple ID is not known yet, so the session starts in memory and is
-    // written under the right name once Apple has said whose it is.
-    let mut client_config = ClientConfig::new("browser-sign-in", None);
-    client_config.endpoints = connect::endpoints();
-    let client = Client::new(client_config)?;
-    client.adopt_browser_session(&cookies).map_err(|err| match err {
-        icloud_api::Error::LoginFailed(detail) => {
-            tracing::info!("{detail}");
-            Error::Setup(
-                tr("Apple did not accept the session from the browser. Try again, and choose Trust when Apple asks.")
-                    .into(),
-            )
-        }
-        other => other.into(),
-    })?;
     let info = client.account_info();
     let apple_id =
         info.apple_id.clone().filter(|id| !id.trim().is_empty()).ok_or_else(|| {
             Error::Setup(tr("Apple accepted the sign-in but did not say which Apple ID it is").into())
         })?;
     client.session().save_as(&apple_id, &config.cookie_dir)?;
-    setup::configure(layout, &apple_id, None)?;
+    setup::configure(layout, &apple_id)?;
     Ok(info)
+}
+
+/// Get a new session from the kept profile, with a browser that shows no
+/// window. It works only while icloud.com still remembers that browser; an
+/// error means the person has to sign in.
+pub fn renew_silently(layout: &Layout) -> Result<()> {
+    let config = Config::load(&layout.config_file(), layout)?;
+    let profile = layout.config_dir.join(PROFILE_DIR);
+    if !config.keep_browser_profile || !profile.is_dir() {
+        return Err(Error::Setup("no kept browser profile to renew the session with".into()));
+    }
+    let marker = layout.state_dir.join(SILENT_MARKER);
+    let recent = fs::metadata(&marker)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < SILENT_AGAIN_AFTER));
+    if recent {
+        return Err(Error::Setup("the session was renewed silently a moment ago and was refused again".into()));
+    }
+    let window = BrowserSignIn::start_kept(&require_browser()?, &profile, Mode::Hidden)?;
+    let client = accepted_by_apple(&window, SILENT_TIMEOUT)?;
+    drop(window);
+
+    let apple_id = client.account_info().apple_id.unwrap_or_default();
+    let expected = config.username.as_str();
+    if !apple_id.eq_ignore_ascii_case(expected) {
+        return Err(Error::Setup("the kept browser profile is signed in to another Apple ID".into()));
+    }
+    client.session().save_as(expected, &config.cookie_dir)?;
+    setup::ensure_private_dir(&layout.state_dir)?;
+    fs::write(marker, "")?;
+    Ok(())
+}
+
+/// Wait until the browser in `window` holds a session Apple accepts.
+fn accepted_by_apple(window: &BrowserSignIn, timeout: Duration) -> Result<Client> {
+    // Keep the browser open while verifying the session with Apple so a user
+    // who is still finishing 2FA or clicking "Trust" does not have the window
+    // closed mid-flow.
+    let mut last_rejected: Option<Vec<BrowserCookie>> = None;
+    let mut saw_unverified = false;
+    window
+        .wait_for_accepted_session(timeout, |cookies| {
+            if last_rejected.as_deref() == Some(cookies) {
+                return Err(None);
+            }
+            let mut client_config = ClientConfig::new("browser-sign-in", None);
+            client_config.endpoints = connect::endpoints();
+            let client = match Client::new(client_config) {
+                Ok(c) => c,
+                Err(err) => return Err(Some(err.into())),
+            };
+            match client.adopt_browser_session(cookies) {
+                Ok(()) => Ok(client),
+                Err(icloud_api::Error::LoginFailed(detail)) => {
+                    tracing::debug!("browser cookies not yet accepted by Apple ({detail}); keeping browser open");
+                    last_rejected = Some(cookies.to_vec());
+                    saw_unverified = true;
+                    Err(None)
+                }
+                Err(err) if err.is_transient() => {
+                    tracing::debug!("transient error verifying browser session ({err}); retrying while browser is open");
+                    Err(None)
+                }
+                Err(other) => Err(Some(other.into())),
+            }
+        })
+        .map_err(|err| {
+            if saw_unverified && err.to_string().contains("timed out") {
+                Error::Setup(
+                    tr("Apple did not accept the session from the browser. Try again, and choose Trust when Apple asks.")
+                        .into(),
+                )
+            } else {
+                err
+            }
+        })
 }
 
 /// [`find_browser`] with the error to show when there is none.
@@ -188,8 +297,34 @@ impl Drop for BrowserProcess {
     }
 }
 
-fn spawn(browser: &Path, profile: &Path) -> Result<Child> {
+/// How the browser is started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A window the person signs in with.
+    Window { kept: bool },
+    /// No window, on the kept profile.
+    Hidden,
+}
+
+fn mode_args(browser: &Path, mode: Mode) -> Vec<&'static str> {
+    let mut args = Vec::new();
+    // Without this a kept profile drops icloud.com's session cookies on start.
+    if mode != (Mode::Window { kept: false }) {
+        args.extend(["--restore-last-session", "--hide-crash-restore-bubble"]);
+    }
+    if mode == Mode::Hidden {
+        args.extend(["--headless=new", "--disable-gpu"]);
+    }
+    // Brave Origin asks about its licence on every new profile.
+    if browser.file_name().is_some_and(|n| n.to_string_lossy().starts_with("brave-origin")) {
+        args.push("--skip-origin-startup-dialog");
+    }
+    args
+}
+
+fn spawn(browser: &Path, profile: &Path, mode: Mode) -> Result<Child> {
     Command::new(browser)
+        .args(mode_args(browser, mode))
         .process_group(0)
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--remote-debugging-port=0")
@@ -199,7 +334,7 @@ fn spawn(browser: &Path, profile: &Path) -> Result<Child> {
         // drivers it is what hangs the GPU.
         .arg("--disable-gpu-rasterization")
         .args(extra_args())
-        .arg(START_URL)
+        .arg(format!("{}/", connect::endpoints().home.trim_end_matches('/')))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -240,22 +375,51 @@ fn parse_active_port(text: &str) -> Option<String> {
 }
 
 fn wait_for_cookie(ws_url: &str, timeout: Duration) -> Result<Vec<BrowserCookie>> {
+    wait_for_cookie_matching(ws_url, timeout, |cookies| Ok(cookies.to_vec()))
+}
+
+fn wait_for_cookie_matching<T>(
+    ws_url: &str,
+    timeout: Duration,
+    mut accept: impl FnMut(&[BrowserCookie]) -> std::result::Result<T, Option<Error>>,
+) -> Result<T> {
     let deadline = Instant::now() + timeout;
     let (mut socket, _) =
         tungstenite::connect(ws_url).map_err(|err| Error::Setup(trf("could not talk to the browser: {}", &[&err])))?;
+    if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+        let _ = tcp.set_read_timeout(Some(WS_READ_TIMEOUT));
+    }
     let closed = || Error::Setup(tr("the browser was closed before the sign-in finished").into());
     for id in 1_u64.. {
         let request = json!({"id": id, "method": "Storage.getCookies"});
         socket.send(tungstenite::Message::text(request.to_string())).map_err(|_| closed())?;
         loop {
-            let message = socket.read().map_err(|_| closed())?;
+            let message = match socket.read() {
+                Ok(msg) => msg,
+                Err(tungstenite::Error::Io(ref err))
+                    if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(Error::Setup(tr("timed out waiting for the sign-in in the browser").into()));
+                    }
+                    continue;
+                }
+                Err(_) => return Err(closed()),
+            };
             let tungstenite::Message::Text(text) = message else { continue };
             let Ok(reply) = serde_json::from_str::<Value>(&text) else { continue };
             if reply.get("id").and_then(Value::as_u64) != Some(id) {
                 continue; // an event, or the answer to something else
             }
             if let Some(cookies) = signed_in_cookies(&reply) {
-                return Ok(cookies);
+                match accept(&cookies) {
+                    Ok(done) => {
+                        close_browser(&mut socket);
+                        return Ok(done);
+                    }
+                    Err(Some(err)) => return Err(err),
+                    Err(None) => {}
+                }
             }
             break;
         }
@@ -267,9 +431,22 @@ fn wait_for_cookie(ws_url: &str, timeout: Duration) -> Result<Vec<BrowserCookie>
     unreachable!("the loop only ends by returning")
 }
 
+/// Ask the browser to quit, so that a kept profile is written out in full,
+/// and wait until it hangs up.
+fn close_browser<S: std::io::Read + std::io::Write>(socket: &mut tungstenite::WebSocket<S>) {
+    let request = json!({"id": 0, "method": "Browser.close"});
+    if socket.send(tungstenite::Message::text(request.to_string())).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + CLOSE_TIMEOUT;
+    while Instant::now() < deadline && socket.read().is_ok() {}
+}
+
 fn is_apple_domain(domain: &str) -> bool {
     let host = domain.trim_start_matches('.');
-    ["icloud.com", "apple.com", "icloud-content.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    ["icloud.com", "icloud.com.cn", "apple.com", "icloud-content.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 /// The Apple cookies in a `Storage.getCookies` reply, once the sign-in is

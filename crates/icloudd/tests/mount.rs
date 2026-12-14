@@ -138,7 +138,7 @@ fn a_new_file_written_through_the_mount_reaches_icloud() {
     m.engine.sync_dirty().unwrap();
 
     assert_eq!(m.drive.contents("/Docs/new.txt").unwrap(), b"from linux");
-    assert!(m.state.list_dirty_entries().unwrap().is_empty());
+    assert_eq!(m.state.list_dirty_entries().unwrap(), [] as [icloud_core::Entry; 0]);
 }
 
 #[test]

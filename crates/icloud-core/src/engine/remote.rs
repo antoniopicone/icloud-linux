@@ -60,6 +60,7 @@ impl Engine {
                 return Ok(());
             }
         }
+        self.require_session()?;
         if !force && let Some(why) = self.recent_listing_failure(path) {
             return Err(crate::Error::Setup(format!("listing {path} failed a moment ago: {why}")));
         }
@@ -123,6 +124,58 @@ impl Engine {
             apply_ms = started.elapsed().saturating_sub(fetched).as_millis()
         );
         Ok(())
+    }
+
+    /// [`list_directory`](Self::list_directory) for somebody who is waiting.
+    ///
+    /// A folder listed before is served from the mirror as it is, and listed
+    /// again in the background: iCloud can take tens of seconds to answer, and
+    /// a file manager (or the volume monitor it waits on) blocks meanwhile.
+    /// Only a folder never listed makes the caller wait.
+    pub fn open_directory(&self, path: &IcPath) -> Result<()> {
+        let inner = &self.inner;
+        let drivewsid = if path.is_root() {
+            None
+        } else {
+            inner.state.get_entry(path)?.and_then(|e| e.node()).map(|n| n.drivewsid)
+        };
+        let listed_at = if path.is_root() || drivewsid.is_some() {
+            inner.state.folder_listed_at_as(path, drivewsid.as_deref())?
+        } else {
+            None
+        };
+        let Some(at) = listed_at else {
+            return self.list_directory(path, false);
+        };
+
+        let age = self.now().saturating_sub(at);
+        if age < i64::try_from(inner.config.refresh_interval.as_secs()).unwrap_or(i64::MAX) {
+            return Ok(());
+        }
+        if !lock(&inner.revalidating).insert(path.clone()) {
+            return Ok(());
+        }
+        let engine = self.clone();
+        let folder = path.clone();
+        let spawned = std::thread::Builder::new().name("icloud-relist".to_owned()).spawn(move || {
+            if let Err(err) = engine.list_directory(&folder, false) {
+                tracing::debug!("could not list {folder} again: {err}");
+            }
+            lock(&engine.inner.revalidating).remove(&folder);
+        });
+        if let Err(err) = spawned {
+            lock(&inner.revalidating).remove(path);
+            tracing::warn!("could not list {path} in the background: {err}");
+        }
+        Ok(())
+    }
+
+    /// Somebody used the folder `path`: keep it fresh in the background for a
+    /// while (crawl mode `lazy`).
+    pub fn note_folder_opened(&self, path: &IcPath) {
+        if let Err(err) = self.inner.state.mark_folder_opened(path) {
+            tracing::debug!("could not record that {path} was opened: {err}");
+        }
     }
 
     /// Why `path` failed to list a moment ago, if it did.
@@ -306,6 +359,7 @@ impl Engine {
             if inner.stop.is_raised() {
                 return Err(crate::Error::Setup("interrupted".into()));
             }
+            self.require_session()?;
             folders += 1;
             let children = match inner.drive.children(&folder) {
                 Ok(children) => children,
@@ -412,13 +466,19 @@ impl Engine {
 
     /// In lazy mode there is no "whole tree" to rescan: only folders somebody
     /// has opened have ever been shown, so only those are worth refreshing.
-    /// With `force` all of them are re-listed, otherwise only stale ones.
+    /// With `force` all of them are re-listed. Otherwise only stale ones among
+    /// the root and the folders opened recently: re-listing everything ever
+    /// browsed never ends on a large drive, and any other folder is listed
+    /// again as soon as it is opened.
     fn refresh_listed_folders(&self, force: bool) -> Result<()> {
         let state = &self.inner.state;
         let folders = if force {
             state.list_listed_folders()?
         } else {
-            state.list_stale_folder_listings(self.inner.config.refresh_interval.as_secs())?
+            state.list_refresh_candidates(
+                self.inner.config.refresh_interval.as_secs(),
+                self.inner.config.refresh_recent.as_secs(),
+            )?
         };
         if folders.is_empty() {
             sync_event!(debug, "lazy-refresh-nothing-to-do");
@@ -427,6 +487,10 @@ impl Engine {
         sync_event!(info, "lazy-refresh-start", folders = folders.len());
         for folder in folders {
             if self.inner.stop.is_raised() {
+                break;
+            }
+            if self.auth_lost() {
+                tracing::warn!("lazy refresh stopped: the iCloud session is no longer valid");
                 break;
             }
             if let Err(err) = self.list_directory(&folder, true) {
@@ -648,6 +712,19 @@ mod tests {
         rig.drive.set_outage(Some(Outage::SessionExpired));
         let _ = rig.engine.list_directory(&IcPath::root(), false);
         assert!(rig.engine.auth_lost());
+    }
+
+    #[test]
+    fn once_the_session_is_lost_listings_and_refreshes_stay_off_the_network() {
+        let rig = seeded();
+        rig.engine.list_directory(&IcPath::root(), false).unwrap();
+        rig.drive.set_outage(Some(Outage::SessionExpired));
+        assert!(rig.engine.list_directory(&IcPath::root(), true).unwrap_err().is_auth());
+        let asked = rig.drive.calls().len();
+
+        assert!(rig.engine.list_directory(&IcPath::root(), true).unwrap_err().is_auth());
+        rig.engine.run_refresh("test", true);
+        assert_eq!(rig.drive.calls().len(), asked, "iCloud is not asked again");
     }
 
     #[test]
@@ -921,6 +998,7 @@ mod tests {
         rig.engine.list_directory(&IcPath::root(), false).unwrap();
         rig.engine.list_directory(&Rig::path("/Docs"), false).unwrap();
         rig.engine.inner.state.mark_folder_listed_at(&Rig::path("/Docs"), None, now() - 10_000).unwrap();
+        rig.engine.note_folder_opened(&Rig::path("/Docs"));
         let before = rig.drive.calls_matching("children:");
 
         rig.engine.refresh_listed_folders(false).unwrap();
@@ -930,6 +1008,29 @@ mod tests {
     }
 
     // ---- full crawl ---------------------------------------------------------------
+
+    #[test]
+    fn a_background_refresh_drops_folders_not_opened_recently() {
+        let rig = seeded();
+        let state = &rig.engine.inner.state;
+        for path in [IcPath::root(), Rig::path("/Docs"), Rig::path("/Docs/Deep")] {
+            rig.engine.list_directory(&path, false).unwrap();
+        }
+        // All stale. /Docs was opened long ago, /Docs/Deep was only listed.
+        for path in [IcPath::root(), Rig::path("/Docs"), Rig::path("/Docs/Deep")] {
+            let id = state.get_entry(&path).unwrap().and_then(|e| e.remote_drivewsid);
+            state.mark_folder_listed_at(&path, id.as_deref(), now() - 10_000).unwrap();
+        }
+        state.mark_folder_opened_at(&Rig::path("/Docs"), now() - 10_000).unwrap();
+        let before = rig.drive.calls_matching("children:");
+
+        rig.engine.refresh_listed_folders(false).unwrap();
+
+        assert_eq!(rig.drive.calls_matching("children:") - before, 1, "the root and nothing else");
+        // Opening one of the others lists it again at once.
+        rig.engine.list_directory(&Rig::path("/Docs"), false).unwrap();
+        assert_eq!(rig.drive.calls_matching("children:") - before, 2);
+    }
 
     #[test]
     fn a_full_crawl_discovers_the_whole_tree() {

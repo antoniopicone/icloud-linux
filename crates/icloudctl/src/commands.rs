@@ -8,12 +8,14 @@ use std::{
 };
 
 use icloud_core::{
-    Config, Error, Layout, Result, browser, connect::client_for, hydrate, setup, setup::Systemctl, sync_request,
+    Config, Error, Layout, Result, browser, hydrate,
+    i18n::{tr, trf},
+    notify, setup,
+    setup::Systemctl,
+    sync_request,
 };
-use secrecy::SecretString;
 
 use crate::{
-    auth::{self, AuthOptions},
     cli::Command,
     prompt::{Prompter, confirm},
 };
@@ -29,7 +31,7 @@ fn load_config(ctx: &Context<'_>) -> Result<Config> {
     let path = ctx.layout.config_file();
     if !path.exists() {
         return Err(Error::Config(format!(
-            "{} not found: run `icloudctl init` and `icloudctl configure`",
+            "{} not found: run `icloudctl init`, then `icloudctl auth`",
             path.display()
         )));
     }
@@ -40,13 +42,8 @@ pub fn run(command: Command, ctx: &mut Context<'_>) -> Result<()> {
     match command {
         Command::Quickstart { mount_dir } => quickstart(ctx, mount_dir),
         Command::Init { mount_dir } => init(ctx, mount_dir),
-        Command::Configure { email, store_password } => configure(ctx, email, store_password),
-        Command::Auth { force_sms, trust_token, from_browser, debug } => {
-            if from_browser {
-                return authenticate_in_browser(ctx);
-            }
-            authenticate(ctx, &AuthOptions { force_sms, trust_token, debug })
-        }
+        Command::Auth { notify } => authenticate(ctx, notify),
+        Command::SignInOffer { file } => sign_in_offer(ctx, &file),
         Command::Start => {
             setup::start(&ctx.layout, ctx.sys)?;
             ctx.ui.say(&setup::status_text(ctx.sys));
@@ -128,35 +125,98 @@ fn init(ctx: &mut Context<'_>, mount_dir: Option<PathBuf>) -> Result<()> {
     ctx.ui.say(&format!("- Config:  {}", ctx.layout.config_file().display()));
     ctx.ui.say(&format!("- Mount:   {}", report.mount_dir.display()));
     ctx.ui.say(&format!("- Service: {}", report.service_file.display()));
-    ctx.ui.say("Next: icloudctl configure, then icloudctl auth");
+    ctx.ui.say("Next: icloudctl auth, to sign in on icloud.com");
     Ok(())
 }
 
-fn configure(ctx: &mut Context<'_>, email: Option<String>, store_password: bool) -> Result<()> {
-    let email = match email {
-        Some(email) => email,
-        None => ctx.ui.line("Apple ID: ")?,
-    };
-    let password = if store_password {
-        ctx.ui.say("The password will be saved in config.yaml (mode 0600).");
-        Some(SecretString::from(ctx.ui.secret("Apple ID password (input hidden): ")?))
-    } else {
-        None
-    };
-    setup::configure(&ctx.layout, &email, password)?;
-    ctx.ui.say(&format!("Saved {}", ctx.layout.config_file().display()));
-    if !store_password {
-        ctx.ui.say("The password is not stored; you will be asked for it when you sign in.");
+/// `icloudctl auth`: sign in on icloud.com, then restart the service if it
+/// runs, so that it picks up the new session.
+fn authenticate(ctx: &mut Context<'_>, notify_user: bool) -> Result<()> {
+    let outcome = sign_in(ctx);
+    match &outcome {
+        Ok(apple_id) => notify(
+            notify_user,
+            tr("Signed in to iCloud"),
+            &match apple_id {
+                Some(id) => trf("Signed in as {}. Open the file again.", &[id]),
+                None => tr("Open the file again.").to_owned(),
+            },
+        ),
+        Err(err) => notify(notify_user, tr("iCloud sign-in failed"), &err.to_string()),
+    }
+    outcome.map(drop)
+}
+
+/// `icloudctl sign-in-offer`: renew the session without bothering anyone if
+/// the kept browser profile allows it; otherwise show the offer and, when it
+/// is clicked, sign in. A sign-in that fails is offered again, so there is
+/// always something to click. The service runs this as a unit of its own, so
+/// the restart at the end of the sign-in does not stop it.
+fn sign_in_offer(ctx: &mut Context<'_>, file_name: &str) -> Result<()> {
+    match browser::renew_silently(&ctx.layout) {
+        Ok(()) => {
+            ctx.ui.say("Renewed the session without a window.");
+            restart_if_active(ctx)?;
+            if !file_name.is_empty() {
+                notify::show(tr("Signed in to iCloud"), tr("Open the file again."));
+            }
+            return Ok(());
+        }
+        Err(err) => ctx.ui.say(&format!("Could not renew the session without a window: {err}")),
+    }
+    let (mut title, mut body, button) = notify::sign_in_offer_text(file_name);
+    loop {
+        let actions = [(notify::DEFAULT_ACTION, button.as_str()), ("sign-in", button.as_str())];
+        match ask(&title, &body, &actions)? {
+            notify::Outcome::Clicked(_) => {}
+            notify::Outcome::Closed | notify::Outcome::TimedOut => return Ok(()),
+        }
+        match sign_in(ctx) {
+            Ok(id) => {
+                let done = match &id {
+                    Some(id) => trf("Signed in as {}. Open the file again.", &[id]),
+                    None => tr("Open the file again.").to_owned(),
+                };
+                notify::show(tr("Signed in to iCloud"), &done);
+                return Ok(());
+            }
+            Err(err) => (title, body) = notify::retry_offer_text(&err.to_string()),
+        }
+    }
+}
+
+/// Show a clickable notification. Right after login the notification server
+/// may not be there yet, so it is given a moment.
+fn ask(title: &str, body: &str, actions: &[(&str, &str)]) -> Result<notify::Outcome> {
+    let mut tries = 0;
+    loop {
+        let asked = notify::Desktop::session()
+            .and_then(|desktop| desktop.ask(title, body, actions, notify::SIGN_IN_OFFER_WAIT));
+        match asked {
+            Ok(outcome) => return Ok(outcome),
+            Err(_) if tries < 12 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => return Err(Error::Setup(format!("could not show the notification: {e}"))),
+        }
+    }
+}
+
+fn restart_if_active(ctx: &mut Context<'_>) -> Result<()> {
+    if setup::is_active(ctx.sys) {
+        setup::restart(&ctx.layout, ctx.sys)?;
+        ctx.ui.say("Restarted the service with the new session.");
     }
     Ok(())
 }
 
-fn authenticate_in_browser(ctx: &mut Context<'_>) -> Result<()> {
+fn sign_in(ctx: &mut Context<'_>) -> Result<Option<String>> {
     load_config(ctx)?; // says to run `init` first when there is none
-    ctx.ui.say("Opening a browser with a temporary profile…");
+    ctx.ui.say("Opening a browser…");
     let ui = &mut *ctx.ui;
     let info = browser::sign_in_and_save(&ctx.layout, &mut || {
-        ui.say("Sign in to iCloud in the window that opened, and answer \"Trust this browser\" when Apple asks.");
+        ui.say("Sign in to iCloud in the window that opened.");
         ui.say("Waiting for the sign-in to finish…");
     })?;
     ctx.ui.say("AUTH_OK");
@@ -164,23 +224,14 @@ fn authenticate_in_browser(ctx: &mut Context<'_>) -> Result<()> {
         ctx.ui.say(&format!("Authenticated as: {id}"));
     }
     ctx.ui.say("The session is saved; no password is stored.");
-    Ok(())
-}
-
-fn authenticate(ctx: &mut Context<'_>, options: &AuthOptions) -> Result<()> {
-    let config = load_config(ctx)?;
-    let client = client_for(&config)?;
-    auth::run(&client, &config, options, ctx.ui)?;
-    ctx.ui.say(&format!("Session saved under {}", config.cookie_dir.display()));
-    Ok(())
+    restart_if_active(ctx)?;
+    Ok(info.apple_id)
 }
 
 fn quickstart(ctx: &mut Context<'_>, mount_dir: Option<PathBuf>) -> Result<()> {
     init(ctx, mount_dir)?;
-    ctx.ui.say("\nNow your Apple ID:");
-    configure(ctx, None, false)?;
-    ctx.ui.say("\nSigning in:");
-    authenticate(ctx, &AuthOptions::default())?;
+    ctx.ui.say("\nSigning in on icloud.com:");
+    sign_in(ctx)?;
     ctx.ui.say("\nStarting the service…");
     setup::start(&ctx.layout, ctx.sys)?;
     ctx.ui.say(&setup::status_text(ctx.sys));
@@ -231,7 +282,7 @@ fn hydrate_command(ctx: &mut Context<'_>, dry_run: bool, verbose: bool) -> Resul
     ctx.ui.say("\nDownloading; press Ctrl-C to pause (safe to re-run).");
     let mut last_report = std::time::Instant::now();
     let ui = &mut *ctx.ui;
-    let report = hydrate::run(&mount, &plan, &cancel, |path, progress| {
+    let report = hydrate::run_concurrent(&mount, &plan, 3, &cancel, |path, progress| {
         if verbose {
             ui.say(&format!("  [{}/{}] {path}", progress.done, progress.total));
         }
@@ -282,9 +333,7 @@ fn mounted_dir(ctx: &Context<'_>, config: &Config) -> Result<PathBuf> {
 /// runs without a terminal, so this is the only way it can report anything.
 fn notify(enabled: bool, title: &str, body: &str) {
     if enabled {
-        let _ = Process::new("notify-send")
-            .args(["--app-name=iCloud", "--icon=folder-download-symbolic", "--", title, body])
-            .status();
+        notify::show(title, body);
     }
 }
 
@@ -322,11 +371,16 @@ fn download_selection(
     let cwd = std::env::current_dir()?;
     let selection = hydrate::resolve_selection(&mount, &picked, &cwd)?;
     if selection.files.is_empty() {
-        return Err(Error::Setup(if selection.outside.is_empty() {
+        return Err(Error::Setup(if let Some((dir, why)) = selection.unreadable.first() {
+            format!("could not list {}: {why}", dir.display())
+        } else if selection.outside.is_empty() {
             "there is no file to download in the selection".into()
         } else {
             format!("not inside iCloud Drive ({}): nothing to download", mount.display())
         }));
+    }
+    for (dir, why) in &selection.unreadable {
+        ctx.ui.say(&format!("Skipped {}: could not list folder ({why}).", dir.display()));
     }
     for item in &selection.outside {
         ctx.ui.say(&format!("Skipped {}: not inside iCloud Drive.", item.display()));
@@ -351,7 +405,7 @@ fn download_selection(
         signal_hook::flag::register(signal, Arc::clone(&cancel))?;
     }
     let ui = &mut *ctx.ui;
-    let report = hydrate::run(&mount, &plan, &cancel, |path, progress| {
+    let report = hydrate::run_concurrent(&mount, &plan, 3, &cancel, |path, progress| {
         ui.say(&format!("  [{}/{}] {path}", progress.done, progress.total));
     });
 
@@ -535,33 +589,6 @@ mod tests {
     fn durations_switch_to_minutes_after_two() {
         assert_eq!(format_duration(Duration::from_secs(90)), "90s");
         assert_eq!(format_duration(Duration::from_secs(125)), "2m 5s");
-    }
-
-    #[test]
-    fn configure_without_the_flag_never_asks_for_a_password_and_never_stores_one() {
-        let (dir, sys) = ctx_parts();
-        let mut ui = Script::new(&["me@example.com"]);
-        run_command(&dir, &sys, &mut ui, Command::Configure { email: None, store_password: false }).unwrap();
-        assert_eq!(ui.asked, ["Apple ID: "], "the password must not even be requested");
-        let saved = fs::read_to_string(Layout::under(dir.path()).config_file()).unwrap();
-        assert!(saved.contains("me@example.com") && !saved.contains("password"));
-        assert!(ui.said_contains("not stored"));
-    }
-
-    #[test]
-    fn configure_with_the_flag_stores_the_password() {
-        let (dir, sys) = ctx_parts();
-        let mut ui = Script::new(&["hunter2"]);
-        run_command(
-            &dir,
-            &sys,
-            &mut ui,
-            Command::Configure { email: Some("me@example.com".into()), store_password: true },
-        )
-        .unwrap();
-        let saved = fs::read_to_string(Layout::under(dir.path()).config_file()).unwrap();
-        assert!(saved.contains("hunter2"));
-        assert!(ui.said_contains("0600"));
     }
 
     #[test]

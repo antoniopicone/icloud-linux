@@ -1,15 +1,9 @@
 # icloud-linux configuration. Copy to ~/.config/icloud-linux/config.yaml (mode 0600),
 # or let `icloudctl init` / `icloud-installer` create it. Every key is optional.
 ---
-# Your Apple ID (email address or phone number).
+# Your Apple ID. `icloudctl auth` writes it after you sign in on icloud.com;
+# there is no password here, and none is ever stored.
 username: "your_apple_id@example.com"
-
-# OPTIONAL and best left out. With a stored password the service can renew an
-# expired session by itself (a trusted session needs no verification code).
-# Without it, an expired session means running `icloudctl auth` again, which
-# happens every few weeks. If you do store it, keep this file at mode 0600.
-#
-# password: "your_apple_id_password"
 
 # Where the local mirror and the sync database live.
 cache_dir: "~/.cache/icloud-linux"
@@ -42,6 +36,11 @@ warmup_mode: "lazy"
 # previews at all.
 preview_max_bytes: 200000
 
+# Keep the browser profile of the sign-in (in this directory, readable only by
+# you): a lapsed session is then renewed without a window while icloud.com
+# still remembers that browser. false = delete it after each sign-in.
+keep_browser_profile: true
+
 # What happens when a path changed both here and on iCloud. "copy" keeps the
 # local version as "<name>.local-conflict-<timestamp>" and uploads it as a new
 # file next to the remote one. Nothing is overwritten silently.
@@ -58,6 +57,10 @@ upload_interval_seconds: 30
 # Re-check remote metadata every N seconds. In lazy mode this also bounds how
 # long a listed folder is trusted before it is listed again.
 remote_refresh_interval_seconds: 300
+# crawl_mode lazy: a folder is refreshed in the background for this long after
+# you last used it. The root always is; any folder is listed again when you open
+# it. 0 refreshes only the root.
+refresh_recent_seconds: 3600
 
 # Download workers (1-16). iCloud downloads one file at a time per session, so
 # raising this only overlaps bookkeeping, not transfers.

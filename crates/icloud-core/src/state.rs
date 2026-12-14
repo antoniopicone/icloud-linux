@@ -1,6 +1,6 @@
 //! The sync state database.
 //!
-//! One SQLite file records, for every path the mirror knows, what iCloud said
+//! One `SQLite` file records, for every path the mirror knows, what iCloud said
 //! about it and what has happened to it locally since. The schema is the one
 //! the Python implementation used, so an existing database is read as it is.
 //!
@@ -59,7 +59,8 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS folder_listings (
         path TEXT PRIMARY KEY,
         remote_drivewsid TEXT,
-        listed_at INTEGER NOT NULL
+        listed_at INTEGER NOT NULL,
+        opened_at INTEGER NOT NULL DEFAULT 0
     );
 ";
 
@@ -223,6 +224,16 @@ impl SyncState {
             .any(|name| name == "remote_shareid");
         if !has_shareid {
             conn.execute("ALTER TABLE entries ADD COLUMN remote_shareid TEXT", [])?;
+        }
+        // Databases from before background refresh was limited to recently
+        // opened folders lack this one. Their folders count as not opened.
+        let has_opened_at = conn
+            .prepare("PRAGMA table_info(folder_listings)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|name| name == "opened_at");
+        if !has_opened_at {
+            conn.execute("ALTER TABLE folder_listings ADD COLUMN opened_at INTEGER NOT NULL DEFAULT 0", [])?;
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -688,6 +699,29 @@ impl SyncState {
     pub fn list_stale_folder_listings(&self, ttl_seconds: u64) -> Result<Vec<IcPath>> {
         let cutoff = now().saturating_sub(i64::try_from(ttl_seconds).unwrap_or(i64::MAX));
         self.folder_paths("SELECT path FROM folder_listings WHERE listed_at < ?1 ORDER BY listed_at ASC", [cutoff])
+    }
+
+    /// Record that somebody just used the listed folder `path`. Does nothing
+    /// for a folder that was never listed.
+    pub fn mark_folder_opened(&self, path: &IcPath) -> Result<()> {
+        self.mark_folder_opened_at(path, now())
+    }
+
+    pub(crate) fn mark_folder_opened_at(&self, path: &IcPath, at: i64) -> Result<()> {
+        self.conn().execute("UPDATE folder_listings SET opened_at = ?2 WHERE path = ?1", params![path.as_str(), at])?;
+        Ok(())
+    }
+
+    /// What a background refresh should list again: listings older than
+    /// `ttl_seconds`, of the root and of folders opened in the last
+    /// `recent_seconds`.
+    pub fn list_refresh_candidates(&self, ttl_seconds: u64, recent_seconds: u64) -> Result<Vec<IcPath>> {
+        let ago = |seconds: u64| now().saturating_sub(i64::try_from(seconds).unwrap_or(i64::MAX));
+        self.folder_paths(
+            "SELECT path FROM folder_listings WHERE listed_at < ?1 AND (path = ?3 OR opened_at > ?2)
+             ORDER BY listed_at ASC",
+            params![ago(ttl_seconds), ago(recent_seconds), IcPath::root().as_str()],
+        )
     }
 
     fn folder_paths(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<IcPath>> {

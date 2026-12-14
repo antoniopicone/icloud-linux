@@ -3,7 +3,8 @@
 //! The file format is the one the Python implementation used, so existing
 //! configurations keep working. Two things are stricter on purpose: unknown
 //! values for the mode options are rejected instead of silently replaced by a
-//! default, and the password is optional and never printed.
+//! default. A `password` key left by older versions is ignored: signing in
+//! happens on icloud.com, and no password is ever stored.
 
 use std::{
     fs,
@@ -14,8 +15,7 @@ use std::{
 };
 
 use icloud_api::DeleteMode;
-use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     dirs::Layout,
@@ -76,11 +76,6 @@ impl Default for FuseOptions {
 pub struct Config {
     /// Apple ID.
     pub username: String,
-    /// Optional. With it the daemon can renew an expired session by itself
-    /// (a trusted session needs no code); without it, an expired session means
-    /// running `icloudctl auth` again. Prefer leaving it out.
-    #[serde(with = "secret_option", skip_serializing_if = "Option::is_none")]
-    pub password: Option<SecretString>,
     pub cache_dir: PathBuf,
     pub cookie_dir: PathBuf,
     /// Where to mount, if not given on the command line.
@@ -93,11 +88,19 @@ pub struct Config {
     pub delete_mode: DeleteMode,
     pub upload_interval_seconds: u64,
     pub remote_refresh_interval_seconds: u64,
+    /// With `crawl_mode: lazy`, how long after its last use a folder is still
+    /// refreshed in the background (default one hour). The root always is, and
+    /// any folder is listed again when opened. 0 means only the root.
+    pub refresh_recent_seconds: u64,
     pub warmup_workers: usize,
     /// Largest file, in bytes, that a thumbnail generator may cause to be
     /// downloaded (default 200 kB). Larger files get no preview until they
     /// are downloaded on purpose; 0 means no file is downloaded for a preview.
     pub preview_max_bytes: u64,
+    /// Keep the browser profile used to sign in, so that a lapsed session can
+    /// be renewed without a window while icloud.com remembers the browser.
+    /// `false`: the profile is deleted after each sign-in.
+    pub keep_browser_profile: bool,
     /// Allow-list of iCloud paths; empty means all.
     pub sync_paths: Vec<String>,
     /// Deny-list of iCloud paths; wins over `sync_paths`.
@@ -111,7 +114,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             username: String::new(),
-            password: None,
             cache_dir: PathBuf::from("~/.cache/icloud-linux"),
             cookie_dir: PathBuf::from("~/.config/icloud-linux/cookies"),
             mount_dir: None,
@@ -121,8 +123,10 @@ impl Default for Config {
             delete_mode: DeleteMode::Trash,
             upload_interval_seconds: 30,
             remote_refresh_interval_seconds: 300,
+            refresh_recent_seconds: 3600,
             warmup_workers: 1,
             preview_max_bytes: crate::reader::DEFAULT_PREVIEW_MAX_BYTES,
+            keep_browser_profile: true,
             sync_paths: Vec::new(),
             exclude_paths: Vec::new(),
             auto_sync: true,
@@ -173,7 +177,7 @@ impl Config {
     /// The user name, or an error saying how to set it.
     pub fn require_username(&self) -> Result<&str> {
         if self.username.trim().is_empty() {
-            Err(Error::Config("no Apple ID configured: run `icloudctl configure`".into()))
+            Err(Error::Config("no Apple ID configured: run `icloudctl auth`".into()))
         } else {
             Ok(self.username.trim())
         }
@@ -211,29 +215,33 @@ impl Config {
 
 /// Atomically write `bytes` to `path` with mode 0600.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
-}
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
-mod secret_option {
-    use super::{Deserialize, Deserializer, ExposeSecret, SecretString, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(value: &Option<SecretString>, s: S) -> Result<S::Ok, S::Error> {
-        match value {
-            Some(secret) => s.serialize_some(secret.expose_secret()),
-            None => s.serialize_none(),
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let pid = std::process::id();
+    let tmp = loop {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{base}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&candidate) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                break candidate;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
         }
+    };
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretString>, D::Error> {
-        Ok(Option::<String>::deserialize(d)?.filter(|s| !s.is_empty()).map(SecretString::from))
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -270,7 +278,6 @@ fuse_options:
 "#;
         let config = Config::parse(yaml, &layout()).unwrap();
         assert_eq!(config.username, "me@example.com");
-        assert_eq!(config.password.as_ref().map(ExposeSecret::expose_secret), Some("secret"));
         assert_eq!(config.cache_dir, PathBuf::from("/home/u/.cache/icloud-linux"));
         assert_eq!(config.crawl_mode, CrawlMode::Lazy, "new option defaults to lazy");
         assert_eq!(config.delete_mode, DeleteMode::Trash);
@@ -283,7 +290,6 @@ fuse_options:
         let config = Config::parse("# nothing\n", &layout()).unwrap();
         assert_eq!(config.upload_interval_seconds, 30);
         assert!(config.auto_sync);
-        assert!(config.password.is_none());
         assert_eq!(config.cache_dir, PathBuf::from("/home/u/.cache/icloud-linux"));
     }
 
@@ -309,15 +315,13 @@ fuse_options:
     }
 
     #[test]
-    fn debug_output_never_contains_the_password() {
-        let config = Config::parse("username: a\npassword: hunter2", &layout()).unwrap();
+    fn a_password_left_by_an_older_version_is_ignored_and_dropped_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::under(dir.path());
+        let config = Config::parse("username: a\npassword: hunter2", &layout).unwrap();
         assert!(!format!("{config:?}").contains("hunter2"));
-    }
-
-    #[test]
-    fn an_empty_password_counts_as_none() {
-        let config = Config::parse("password: ''", &layout()).unwrap();
-        assert!(config.password.is_none());
+        config.save(&layout.config_file()).unwrap();
+        assert!(!fs::read_to_string(layout.config_file()).unwrap().contains("hunter2"));
     }
 
     #[test]
@@ -326,7 +330,6 @@ fuse_options:
         let layout = Layout::under(dir.path());
         let mut config = Config::for_layout(&layout);
         config.username = "me@example.com".into();
-        config.password = Some(SecretString::from("pw".to_owned()));
         config.sync_paths = vec!["/A".into()];
         config.crawl_mode = CrawlMode::Full;
 
@@ -339,18 +342,8 @@ fuse_options:
 
         let loaded = Config::load(&path, &layout).unwrap();
         assert_eq!(loaded.username, "me@example.com");
-        assert_eq!(loaded.password.as_ref().map(ExposeSecret::expose_secret), Some("pw"));
         assert_eq!(loaded.crawl_mode, CrawlMode::Full);
         assert_eq!(loaded.sync_paths, ["/A"]);
-    }
-
-    #[test]
-    fn a_config_without_a_password_does_not_write_the_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = Layout::under(dir.path());
-        let path = layout.config_file();
-        Config::for_layout(&layout).save(&path).unwrap();
-        assert!(!fs::read_to_string(path).unwrap().contains("password"));
     }
 
     #[test]
