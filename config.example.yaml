@@ -52,6 +52,10 @@ upload_interval_seconds: 30
 # Re-check remote metadata every N seconds. In lazy mode this also bounds how
 # long a listed folder is trusted before it is listed again.
 remote_refresh_interval_seconds: 300
+# crawl_mode lazy: a folder is refreshed in the background for this long after
+# you last used it. The root always is; any folder is listed again when you open
+# it. 0 refreshes only the root.
+refresh_recent_seconds: 3600
 
 # Download workers (1-16). iCloud downloads one file at a time per session, so
 # raising this only overlaps bookkeeping, not transfers.

@@ -103,7 +103,7 @@ icloudctl uninstall [--purge]
 
 ## How it works
 
-**Listing.** Nothing is crawled at startup. A folder is listed from iCloud the first time something reads it, and at most once per `remote_refresh_interval_seconds`. `ls ~/iCloud` lists the root and nothing else. The mount is up in seconds however large the drive is. Listing never downloads file contents: each file is a sparse placeholder with the right name, size and date. (`crawl_mode: full` restores a whole-drive crawl if you prefer it.)
+**Listing.** Nothing is crawled at startup. A folder is listed from iCloud the first time something reads it, and at most once per `remote_refresh_interval_seconds`. In the background only the root and the folders used in the last `refresh_recent_seconds` (one hour) are listed again. `ls ~/iCloud` lists the root and nothing else. The mount is up in seconds however large the drive is. Listing never downloads file contents: each file is a sparse placeholder with the right name, size and date. (`crawl_mode: full` restores a whole-drive crawl if you prefer it.)
 
 **Downloading.** A file's contents are fetched only when a person asks: by opening it (double click) or by choosing **Download from iCloud** on it (or on a folder) in the right-click menu of Files, under *Scripts*. It is downloaded once into `~/.cache/icloud-linux/mirror`, writing to a temporary file and renaming into place so a reader never sees half a file. A download that raced with a local delete or an edit is discarded rather than committed.
 

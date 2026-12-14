@@ -115,6 +115,9 @@ pub struct EngineConfig {
     pub delete_mode: DeleteMode,
     pub upload_interval: Duration,
     pub refresh_interval: Duration,
+    /// How long after its last use a folder is still refreshed in the
+    /// background (crawl mode `lazy`).
+    pub refresh_recent: Duration,
     pub warmup_workers: usize,
     pub auto_sync: bool,
     /// After a folder failed to list, how long before opening it triggers
@@ -132,6 +135,7 @@ impl EngineConfig {
             delete_mode: config.delete_mode,
             upload_interval: config.upload_interval(),
             refresh_interval: config.refresh_interval(),
+            refresh_recent: Duration::from_secs(config.refresh_recent_seconds),
             warmup_workers: config.warmup_workers,
             auto_sync: config.auto_sync,
             listing_retry_backoff: Duration::from_secs(15),

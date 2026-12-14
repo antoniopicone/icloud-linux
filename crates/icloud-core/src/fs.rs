@@ -262,6 +262,9 @@ impl FsCore {
                 return Err(Errno::IO);
             }
         }
+        if let Some(engine) = self.lazy_listing() {
+            engine.note_folder_opened(path);
+        }
         if !self.mirror.exists(path) {
             return Err(Errno::NOENT);
         }
@@ -305,6 +308,14 @@ impl FsCore {
         }
         if for_write {
             self.check_mutation("open", &[path])?;
+        }
+        // A file can be opened without its folder being browsed (recent files,
+        // a typed path), and that folder may no longer be refreshed in the
+        // background: bring it up to date first.
+        if let Some(engine) = self.lazy_listing() {
+            let parent = path.parent();
+            self.list_if_lazy(&parent);
+            engine.note_folder_opened(&parent);
         }
         let Some(entry) = self.live_entry("open", path)? else {
             return Err(Errno::NOENT);
@@ -749,6 +760,24 @@ mod tests {
         assert!(rig.fs.readdir(&IcPath::root()).unwrap().is_empty());
         assert_eq!(rig.fs.getattr(&p("/f")).unwrap_err(), Errno::NOENT);
         assert_eq!(rig.drive.calls().len(), 0);
+    }
+
+    #[test]
+    fn browsing_a_folder_or_opening_a_file_keeps_that_folder_refreshed() {
+        let rig = Rig::seeded();
+        let state = rig.engine.state();
+        let candidates = || state.list_refresh_candidates(0, 3600).unwrap();
+        rig.names("/");
+        rig.engine.list_directory(&p("/Docs"), false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(candidates(), [IcPath::root()], "listed is not the same as opened");
+
+        rig.names("/Docs");
+        assert!(candidates().contains(&p("/Docs")));
+
+        state.mark_folder_opened_at(&p("/Docs"), 0).unwrap();
+        rig.fs.open(&p("/Docs/a.txt"), false).unwrap();
+        assert!(candidates().contains(&p("/Docs")));
     }
 
     #[test]

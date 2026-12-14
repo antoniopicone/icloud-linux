@@ -126,6 +126,14 @@ impl Engine {
         Ok(())
     }
 
+    /// Somebody used the folder `path`: keep it fresh in the background for a
+    /// while (crawl mode `lazy`).
+    pub fn note_folder_opened(&self, path: &IcPath) {
+        if let Err(err) = self.inner.state.mark_folder_opened(path) {
+            tracing::debug!("could not record that {path} was opened: {err}");
+        }
+    }
+
     /// Why `path` failed to list a moment ago, if it did.
     fn recent_listing_failure(&self, path: &IcPath) -> Option<String> {
         let backoff = self.inner.config.listing_retry_backoff;
@@ -414,13 +422,19 @@ impl Engine {
 
     /// In lazy mode there is no "whole tree" to rescan: only folders somebody
     /// has opened have ever been shown, so only those are worth refreshing.
-    /// With `force` all of them are re-listed, otherwise only stale ones.
+    /// With `force` all of them are re-listed. Otherwise only stale ones among
+    /// the root and the folders opened recently: re-listing everything ever
+    /// browsed never ends on a large drive, and any other folder is listed
+    /// again as soon as it is opened.
     fn refresh_listed_folders(&self, force: bool) -> Result<()> {
         let state = &self.inner.state;
         let folders = if force {
             state.list_listed_folders()?
         } else {
-            state.list_stale_folder_listings(self.inner.config.refresh_interval.as_secs())?
+            state.list_refresh_candidates(
+                self.inner.config.refresh_interval.as_secs(),
+                self.inner.config.refresh_recent.as_secs(),
+            )?
         };
         if folders.is_empty() {
             sync_event!(debug, "lazy-refresh-nothing-to-do");
@@ -940,6 +954,7 @@ mod tests {
         rig.engine.list_directory(&IcPath::root(), false).unwrap();
         rig.engine.list_directory(&Rig::path("/Docs"), false).unwrap();
         rig.engine.inner.state.mark_folder_listed_at(&Rig::path("/Docs"), None, now() - 10_000).unwrap();
+        rig.engine.note_folder_opened(&Rig::path("/Docs"));
         let before = rig.drive.calls_matching("children:");
 
         rig.engine.refresh_listed_folders(false).unwrap();
@@ -949,6 +964,29 @@ mod tests {
     }
 
     // ---- full crawl ---------------------------------------------------------------
+
+    #[test]
+    fn a_background_refresh_drops_folders_not_opened_recently() {
+        let rig = seeded();
+        let state = &rig.engine.inner.state;
+        for path in [IcPath::root(), Rig::path("/Docs"), Rig::path("/Docs/Deep")] {
+            rig.engine.list_directory(&path, false).unwrap();
+        }
+        // All stale. /Docs was opened long ago, /Docs/Deep was only listed.
+        for path in [IcPath::root(), Rig::path("/Docs"), Rig::path("/Docs/Deep")] {
+            let id = state.get_entry(&path).unwrap().and_then(|e| e.remote_drivewsid);
+            state.mark_folder_listed_at(&path, id.as_deref(), now() - 10_000).unwrap();
+        }
+        state.mark_folder_opened_at(&Rig::path("/Docs"), now() - 10_000).unwrap();
+        let before = rig.drive.calls_matching("children:");
+
+        rig.engine.refresh_listed_folders(false).unwrap();
+
+        assert_eq!(rig.drive.calls_matching("children:") - before, 1, "the root and nothing else");
+        // Opening one of the others lists it again at once.
+        rig.engine.list_directory(&Rig::path("/Docs"), false).unwrap();
+        assert_eq!(rig.drive.calls_matching("children:") - before, 2);
+    }
 
     #[test]
     fn a_full_crawl_discovers_the_whole_tree() {

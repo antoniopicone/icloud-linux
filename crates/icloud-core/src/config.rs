@@ -88,6 +88,10 @@ pub struct Config {
     pub delete_mode: DeleteMode,
     pub upload_interval_seconds: u64,
     pub remote_refresh_interval_seconds: u64,
+    /// With `crawl_mode: lazy`, how long after its last use a folder is still
+    /// refreshed in the background (default one hour). The root always is, and
+    /// any folder is listed again when opened. 0 means only the root.
+    pub refresh_recent_seconds: u64,
     pub warmup_workers: usize,
     /// Largest file, in bytes, that a thumbnail generator may cause to be
     /// downloaded (default 200 kB). Larger files get no preview until they
@@ -115,6 +119,7 @@ impl Default for Config {
             delete_mode: DeleteMode::Trash,
             upload_interval_seconds: 30,
             remote_refresh_interval_seconds: 300,
+            refresh_recent_seconds: 3600,
             warmup_workers: 1,
             preview_max_bytes: crate::reader::DEFAULT_PREVIEW_MAX_BYTES,
             sync_paths: Vec::new(),
