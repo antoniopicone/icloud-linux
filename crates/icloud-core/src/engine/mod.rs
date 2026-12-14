@@ -179,6 +179,8 @@ struct Inner {
     attempts: Mutex<HashMap<IcPath, u32>>,
     /// Folders whose last listing failed, when and why.
     listing_failures: Mutex<HashMap<IcPath, (Instant, String)>>,
+    /// Folders being listed again in the background.
+    revalidating: Mutex<HashSet<IcPath>>,
     planned: AtomicU64,
     completed: AtomicU64,
 
@@ -227,6 +229,7 @@ impl Engine {
                 scheduled: Mutex::new(HashSet::new()),
                 attempts: Mutex::new(HashMap::new()),
                 listing_failures: Mutex::new(HashMap::new()),
+                revalidating: Mutex::new(HashSet::new()),
                 planned: AtomicU64::new(0),
                 completed: AtomicU64::new(0),
                 stop: Signal::default(),

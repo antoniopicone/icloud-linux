@@ -184,7 +184,7 @@ impl FsCore {
 
     fn list_if_lazy(&self, path: &IcPath) {
         if let Some(engine) = self.lazy_listing()
-            && let Err(err) = engine.list_directory(path, false)
+            && let Err(err) = engine.open_directory(path)
         {
             // Never fail a lookup because of the network: what is already
             // in the mirror is still shown.
@@ -252,7 +252,7 @@ impl FsCore {
             return Err(Errno::NOENT);
         }
         if let Some(engine) = self.lazy_listing()
-            && let Err(err) = engine.list_directory(path, false)
+            && let Err(err) = engine.open_directory(path)
         {
             tracing::warn!("could not list {path}: {err}");
             // A folder listed before is still worth showing as it was. One that
@@ -709,6 +709,26 @@ mod tests {
     }
 
     // ---- lookup and listing -----------------------------------------------------
+
+    #[test]
+    fn a_folder_listed_before_is_shown_at_once_and_listed_again_behind() {
+        let rig = Rig::with(
+            SyncPolicy::unrestricted(),
+            FsOptions::default(),
+            EngineConfig { auto_sync: false, refresh_interval: std::time::Duration::ZERO, ..EngineConfig::default() },
+        );
+        rig.drive.add_file("/", "old.txt", b"old", 1);
+        assert_eq!(rig.names("/"), ["old.txt"]);
+
+        rig.drive.add_file("/", "new.txt", b"new", 2);
+        // What is already known, without waiting for iCloud.
+        assert_eq!(rig.names("/"), ["old.txt"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rig.names("/") != ["new.txt", "old.txt"] {
+            assert!(std::time::Instant::now() < deadline, "never listed again");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 
     #[test]
     fn the_root_always_exists_and_is_a_directory() {

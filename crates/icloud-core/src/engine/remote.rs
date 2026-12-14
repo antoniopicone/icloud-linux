@@ -126,6 +126,50 @@ impl Engine {
         Ok(())
     }
 
+    /// [`list_directory`](Self::list_directory) for somebody who is waiting.
+    ///
+    /// A folder listed before is served from the mirror as it is, and listed
+    /// again in the background: iCloud can take tens of seconds to answer, and
+    /// a file manager (or the volume monitor it waits on) blocks meanwhile.
+    /// Only a folder never listed makes the caller wait.
+    pub fn open_directory(&self, path: &IcPath) -> Result<()> {
+        let inner = &self.inner;
+        let drivewsid = if path.is_root() {
+            None
+        } else {
+            inner.state.get_entry(path)?.and_then(|e| e.node()).map(|n| n.drivewsid)
+        };
+        let listed_at = if path.is_root() || drivewsid.is_some() {
+            inner.state.folder_listed_at_as(path, drivewsid.as_deref())?
+        } else {
+            None
+        };
+        let Some(at) = listed_at else {
+            return self.list_directory(path, false);
+        };
+
+        let age = self.now().saturating_sub(at);
+        if age < i64::try_from(inner.config.refresh_interval.as_secs()).unwrap_or(i64::MAX) {
+            return Ok(());
+        }
+        if !lock(&inner.revalidating).insert(path.clone()) {
+            return Ok(());
+        }
+        let engine = self.clone();
+        let folder = path.clone();
+        let spawned = std::thread::Builder::new().name("icloud-relist".to_owned()).spawn(move || {
+            if let Err(err) = engine.list_directory(&folder, false) {
+                tracing::debug!("could not list {folder} again: {err}");
+            }
+            lock(&engine.inner.revalidating).remove(&folder);
+        });
+        if let Err(err) = spawned {
+            lock(&inner.revalidating).remove(path);
+            tracing::warn!("could not list {path} in the background: {err}");
+        }
+        Ok(())
+    }
+
     /// Somebody used the folder `path`: keep it fresh in the background for a
     /// while (crawl mode `lazy`).
     pub fn note_folder_opened(&self, path: &IcPath) {
