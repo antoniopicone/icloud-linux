@@ -106,7 +106,7 @@ fn zero_byte_files_are_not_requested_at_all() {
     let (drive, _) = drive(&server);
     let mut out = Vec::new();
     drive.open(&file("empty", 0)).unwrap().read_to_end(&mut out).unwrap();
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [u8; 0]);
     assert_eq!(any.calls(), 0);
 }
 

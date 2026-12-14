@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(rig.drive.contents("/Docs/target.txt").unwrap(), b"old content");
         assert_eq!(rig.drive.trashed(), ["target.txt"], "the displaced file is recoverable from Recently Deleted");
         assert!(!rig.drive.exists("/Docs/target 2.txt"));
-        assert!(rig.engine.inner.state.list_dirty_entries().unwrap().is_empty());
+        assert_eq!(rig.engine.inner.state.list_dirty_entries().unwrap(), [] as [crate::state::Entry; 0]);
     }
 
     // ---- deletes ---------------------------------------------------------------------
@@ -547,7 +547,7 @@ mod tests {
         delete_locally(&rig, "/gone.txt");
         rig.engine.sync_dirty().unwrap();
         assert!(!rig.drive.exists("/gone.txt"));
-        assert!(rig.drive.trashed().is_empty());
+        assert_eq!(rig.drive.trashed(), [] as [String; 0]);
     }
 
     #[test]

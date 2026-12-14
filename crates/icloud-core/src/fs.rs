@@ -777,7 +777,7 @@ mod tests {
             EngineConfig { crawl_mode: CrawlMode::Full, auto_sync: false, ..EngineConfig::default() },
         );
         rig.drive.add_file("/", "f", b"x", 1);
-        assert!(rig.fs.readdir(&IcPath::root()).unwrap().is_empty());
+        assert_eq!(rig.fs.readdir(&IcPath::root()).unwrap(), [] as [DirItem; 0]);
         assert_eq!(rig.fs.getattr(&p("/f")).unwrap_err(), Errno::NOENT);
         assert_eq!(rig.drive.calls().len(), 0);
     }
@@ -865,7 +865,7 @@ mod tests {
     fn the_indexer_marker_is_invisible() {
         let rig = Rig::new();
         assert_eq!(rig.fs.getattr(&p("/.trackerignore")).unwrap_err(), Errno::NOENT);
-        assert!(rig.names("/").is_empty());
+        assert_eq!(rig.names("/"), [] as [String; 0]);
         assert_eq!(rig.fs.create(&p("/.trackerignore"), 0o644).unwrap_err(), Errno::ACCESS);
         assert_eq!(rig.fs.open(&p("/.trackerignore"), false).unwrap_err(), Errno::NOENT);
     }

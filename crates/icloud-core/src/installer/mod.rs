@@ -345,7 +345,7 @@ mod tests {
     fn preflight_only_lists_what_matters_before_installing() {
         let (_d, _layout, _sys, backend) = backend();
         let checks = backend.preflight();
-        assert!(!checks.is_empty());
+        assert_ne!(checks, [] as [setup::Check; 0]);
         for check in &checks {
             assert!(matches!(check.severity, Severity::Ok | Severity::Missing), "{check:?}");
             assert!(!check.message.contains("config"), "config problems are expected before install");
