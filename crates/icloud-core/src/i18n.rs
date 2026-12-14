@@ -267,6 +267,12 @@ const ITALIAN: &[(&str, &str)] = &[
         "Impossibile raggiungere iCloud. Controlla la connessione, poi apri di nuovo il file.",
     ),
     ("Sign in on icloud.com", "Accedi su icloud.com"),
+    ("iCloud sign-in needed", "Serve accedere a iCloud"),
+    (
+        "The iCloud session has expired. Click to sign in again on icloud.com.",
+        "La sessione di iCloud è scaduta. Fai clic per accedere di nuovo su icloud.com.",
+    ),
+    ("{}. Click to try again.", "{}. Fai clic per riprovare."),
     // icloudctl auth --notify, after a click on that notification
     ("Signed in to iCloud", "Accesso a iCloud eseguito"),
     ("Signed in as {}. Open the file again.", "Accesso eseguito come {}. Apri di nuovo il file."),

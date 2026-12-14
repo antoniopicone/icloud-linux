@@ -81,7 +81,9 @@ icloudctl start
 
 ## Signing in
 
-You sign in on icloud.com, in a browser window: `icloudctl auth`, the installer, or a click on the "session expired" notification. A Chromium-based browser opens with a temporary profile (Chromium, Chrome, Brave, Brave Origin, Edge, Vivaldi, or the system default browser if it is one of them; `ICLOUD_BROWSER` picks another, `ICLOUD_BROWSER_ARGS` adds flags). You type your Apple ID, password and verification code there, on Apple's page; this program never sees them. It takes the browser's Apple cookies from that profile, has Apple confirm them, saves the session and the Apple ID, and deletes the profile. No password is stored anywhere.
+You sign in on icloud.com, in a browser window: `icloudctl auth`, the installer, or a click on the "session expired" notification. A Chromium-based browser opens with a profile of its own (Chromium, Chrome, Brave, Brave Origin, Edge, Vivaldi, or the system default browser if it is one of them; `ICLOUD_BROWSER` picks another, `ICLOUD_BROWSER_ARGS` adds flags). You type your Apple ID, password and verification code there, on Apple's page; this program never sees them. It takes the browser's Apple cookies from that profile, has Apple confirm them, saves the session and the Apple ID. No password is stored anywhere.
+
+The profile is kept in `~/.config/icloud-linux/browser-profile`, readable only by you. When the session lapses, the same browser is first opened without a window to get a new one; this works only while icloud.com still remembers it (tick "Keep me signed in"). Otherwise a notification asks you to sign in, and a sign-in that fails is offered again. The kept profile holds a signed-in icloud.com session: `keep_browser_profile: false` deletes it after each sign-in instead.
 
 While the service runs it renews the session every few minutes, the way icloud.com does from an open tab, and once more when iCloud stops accepting it. If Apple ends the session anyway, opening a file that is not downloaded yet shows a notification; click it to sign in again. `icloudctl auth` restarts the service with the new session when it is done.
 

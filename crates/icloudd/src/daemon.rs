@@ -12,7 +12,7 @@ use fuser::{Config as MountConfig, MountOption, Session, SessionACL};
 use icloud_core::{
     Config, Engine, EngineConfig, FsCore, FsOptions, Layout, Mirror, SyncPolicy, SyncState,
     connect::{Connection, connect},
-    notify::{DesktopNotifier, FailureReporter},
+    notify::{DesktopNotifier, FailureReporter, Notifier},
     setup::cleanup_mountpoint,
     thumbnails,
 };
@@ -33,6 +33,8 @@ const SESSION_RENEW_INTERVAL: Duration = Duration::from_secs(300);
 /// Poll slice for the session keep-alive thread, so shutdown is prompt and
 /// wake-from-sleep or a fresh `icloudctl auth` on disk is noticed quickly.
 const SESSION_POLL_SLICE: Duration = Duration::from_secs(5);
+/// A poll slice that lasts this long means the computer slept through it.
+const SESSION_SLEEP_GAP: Duration = Duration::from_secs(60);
 /// Initial retry delay when a renewal fails due to a transient network outage
 /// (e.g. Wi-Fi reconnecting after boot or laptop wake).
 const SESSION_RETRY_INITIAL: Duration = Duration::from_secs(15);
@@ -89,6 +91,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn std::error::Error>> {
                 "starting UNAUTHENTICATED: {reason}. The cache is served read-only. \
                  Run `icloudctl auth` to sign in again."
             );
+            DesktopNotifier::default().offer_sign_in("");
             (None, None, None, false)
         }
     };
@@ -171,22 +174,36 @@ fn run_session_keepalive(
     let mut transient_failures: u32 = 0;
     let mut next_wait = if started_offline { SESSION_RETRY_INITIAL } else { SESSION_RENEW_INTERVAL };
     let mut last_attempt = Instant::now();
-    let mut last_wall = SystemTime::now();
+    let mut last_slice = SystemTime::now();
+    let notifier = DesktopNotifier::default();
+    let mut offered = false;
 
     while !engine.is_stopped() {
         thread::sleep(SESSION_POLL_SLICE);
         if engine.is_stopped() {
             break;
         }
-        let now_wall = SystemTime::now();
-        let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or(Duration::ZERO);
-        let woke_from_sleep = wall_elapsed >= SESSION_RENEW_INTERVAL;
+        // The wall clock runs while the computer sleeps, so a slice that took
+        // much longer than it should means it has just woken up.
+        let now = SystemTime::now();
+        let slept = now.duration_since(last_slice).unwrap_or(Duration::ZERO);
+        last_slice = now;
+        let woke_from_sleep = slept >= SESSION_SLEEP_GAP;
+        // Say so as soon as the session is lost, and again after each sleep,
+        // without waiting for a file that fails to open.
+        if engine.auth_lost() {
+            if !offered || woke_from_sleep {
+                notifier.offer_sign_in("");
+                offered = true;
+            }
+        } else {
+            offered = false;
+        }
         let newer_on_disk = client.session().has_newer_on_disk();
 
         // Once auth is known to be lost, stop polling Apple every few minutes;
         // wait until a fresh sign-in writes newer cookies to disk.
         if engine.auth_lost() && !newer_on_disk {
-            last_wall = now_wall;
             continue;
         }
 
@@ -195,14 +212,10 @@ fn run_session_keepalive(
             continue;
         }
         if woke_from_sleep && !newer_on_disk {
-            tracing::info!(
-                "system clock jumped by {}s; proactively renewing the iCloud session",
-                wall_elapsed.as_secs()
-            );
+            tracing::info!("system clock jumped by {}s; proactively renewing the iCloud session", slept.as_secs());
         }
 
         last_attempt = Instant::now();
-        last_wall = now_wall;
         match icloud_session.renew_now() {
             Ok(()) => {
                 engine.clear_auth_lost();

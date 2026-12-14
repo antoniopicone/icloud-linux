@@ -147,29 +147,73 @@ fn authenticate(ctx: &mut Context<'_>, notify_user: bool) -> Result<()> {
     outcome.map(drop)
 }
 
-/// `icloudctl sign-in-offer`: show the offer and, when it is clicked, sign
-/// in. The service runs this as a unit of its own, so the restart at the end
-/// of the sign-in does not stop it.
+/// `icloudctl sign-in-offer`: renew the session without bothering anyone if
+/// the kept browser profile allows it; otherwise show the offer and, when it
+/// is clicked, sign in. A sign-in that fails is offered again, so there is
+/// always something to click. The service runs this as a unit of its own, so
+/// the restart at the end of the sign-in does not stop it.
 fn sign_in_offer(ctx: &mut Context<'_>, file_name: &str) -> Result<()> {
-    let (title, body, button) = notify::sign_in_offer_text(file_name);
-    let desktop = notify::Desktop::session().map_err(|e| Error::Setup(format!("no desktop to notify: {e}")))?;
-    let outcome = desktop
-        .ask(
-            &title,
-            &body,
-            &[(notify::DEFAULT_ACTION, button.as_str()), ("sign-in", button.as_str())],
-            notify::SIGN_IN_OFFER_WAIT,
-        )
-        .map_err(|e| Error::Setup(format!("could not show the notification: {e}")))?;
-    match outcome {
-        notify::Outcome::Clicked(_) => authenticate(ctx, true),
-        notify::Outcome::Closed | notify::Outcome::TimedOut => Ok(()),
+    match browser::renew_silently(&ctx.layout) {
+        Ok(()) => {
+            ctx.ui.say("Renewed the session without a window.");
+            restart_if_active(ctx)?;
+            if !file_name.is_empty() {
+                notify::show(tr("Signed in to iCloud"), tr("Open the file again."));
+            }
+            return Ok(());
+        }
+        Err(err) => ctx.ui.say(&format!("Could not renew the session without a window: {err}")),
     }
+    let (mut title, mut body, button) = notify::sign_in_offer_text(file_name);
+    loop {
+        let actions = [(notify::DEFAULT_ACTION, button.as_str()), ("sign-in", button.as_str())];
+        match ask(&title, &body, &actions)? {
+            notify::Outcome::Clicked(_) => {}
+            notify::Outcome::Closed | notify::Outcome::TimedOut => return Ok(()),
+        }
+        match sign_in(ctx) {
+            Ok(id) => {
+                let done = match &id {
+                    Some(id) => trf("Signed in as {}. Open the file again.", &[id]),
+                    None => tr("Open the file again.").to_owned(),
+                };
+                notify::show(tr("Signed in to iCloud"), &done);
+                return Ok(());
+            }
+            Err(err) => (title, body) = notify::retry_offer_text(&err.to_string()),
+        }
+    }
+}
+
+/// Show a clickable notification. Right after login the notification server
+/// may not be there yet, so it is given a moment.
+fn ask(title: &str, body: &str, actions: &[(&str, &str)]) -> Result<notify::Outcome> {
+    let mut tries = 0;
+    loop {
+        let asked = notify::Desktop::session()
+            .and_then(|desktop| desktop.ask(title, body, actions, notify::SIGN_IN_OFFER_WAIT));
+        match asked {
+            Ok(outcome) => return Ok(outcome),
+            Err(_) if tries < 12 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            Err(e) => return Err(Error::Setup(format!("could not show the notification: {e}"))),
+        }
+    }
+}
+
+fn restart_if_active(ctx: &mut Context<'_>) -> Result<()> {
+    if setup::is_active(ctx.sys) {
+        setup::restart(&ctx.layout, ctx.sys)?;
+        ctx.ui.say("Restarted the service with the new session.");
+    }
+    Ok(())
 }
 
 fn sign_in(ctx: &mut Context<'_>) -> Result<Option<String>> {
     load_config(ctx)?; // says to run `init` first when there is none
-    ctx.ui.say("Opening a browser with a temporary profile…");
+    ctx.ui.say("Opening a browser…");
     let ui = &mut *ctx.ui;
     let info = browser::sign_in_and_save(&ctx.layout, &mut || {
         ui.say("Sign in to iCloud in the window that opened.");
@@ -180,10 +224,7 @@ fn sign_in(ctx: &mut Context<'_>) -> Result<Option<String>> {
         ctx.ui.say(&format!("Authenticated as: {id}"));
     }
     ctx.ui.say("The session is saved; no password is stored.");
-    if setup::is_active(ctx.sys) {
-        setup::restart(&ctx.layout, ctx.sys)?;
-        ctx.ui.say("Restarted the service with the new session.");
-    }
+    restart_if_active(ctx)?;
     Ok(info.apple_id)
 }
 

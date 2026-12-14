@@ -36,6 +36,11 @@ warmup_mode: "lazy"
 # previews at all.
 preview_max_bytes: 200000
 
+# Keep the browser profile of the sign-in (in this directory, readable only by
+# you): a lapsed session is then renewed without a window while icloud.com
+# still remembers that browser. false = delete it after each sign-in.
+keep_browser_profile: true
+
 # What happens when a path changed both here and on iCloud. "copy" keeps the
 # local version as "<name>.local-conflict-<timestamp>" and uploads it as a new
 # file next to the remote one. Nothing is overwritten silently.

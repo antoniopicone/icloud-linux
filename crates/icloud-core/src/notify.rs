@@ -242,12 +242,25 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 
 /// The offer to sign in again: title, text and the label of its button.
 pub fn sign_in_offer_text(file_name: &str) -> (String, String, String) {
-    (
-        trf("Could not open “{}”", &[&file_name]),
-        tr("The iCloud session has expired, so the file cannot be downloaded. Click to sign in again on icloud.com.")
-            .to_owned(),
-        tr("Sign in on icloud.com").to_owned(),
-    )
+    let (title, body) = if file_name.is_empty() {
+        // The daemon found out by itself: no file to name.
+        (
+            tr("iCloud sign-in needed").to_owned(),
+            tr("The iCloud session has expired. Click to sign in again on icloud.com.").to_owned(),
+        )
+    } else {
+        (
+            trf("Could not open “{}”", &[&file_name]),
+            tr("The iCloud session has expired, so the file cannot be downloaded. Click to sign in again on icloud.com.")
+                .to_owned(),
+        )
+    };
+    (title, body, tr("Sign in on icloud.com").to_owned())
+}
+
+/// The offer after a sign-in that did not work: title and text.
+pub fn retry_offer_text(why: &str) -> (String, String) {
+    (tr("iCloud sign-in failed").to_owned(), trf("{}. Click to try again.", &[&why]))
 }
 
 /// Why a file could not be downloaded for the person who opened it.

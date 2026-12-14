@@ -97,6 +97,10 @@ pub struct Config {
     /// downloaded (default 200 kB). Larger files get no preview until they
     /// are downloaded on purpose; 0 means no file is downloaded for a preview.
     pub preview_max_bytes: u64,
+    /// Keep the browser profile used to sign in, so that a lapsed session can
+    /// be renewed without a window while icloud.com remembers the browser.
+    /// `false`: the profile is deleted after each sign-in.
+    pub keep_browser_profile: bool,
     /// Allow-list of iCloud paths; empty means all.
     pub sync_paths: Vec<String>,
     /// Deny-list of iCloud paths; wins over `sync_paths`.
@@ -122,6 +126,7 @@ impl Default for Config {
             refresh_recent_seconds: 3600,
             warmup_workers: 1,
             preview_max_bytes: crate::reader::DEFAULT_PREVIEW_MAX_BYTES,
+            keep_browser_profile: true,
             sync_paths: Vec::new(),
             exclude_paths: Vec::new(),
             auto_sync: true,
