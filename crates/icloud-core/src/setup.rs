@@ -92,6 +92,8 @@ Restart=on-failure
 RestartSec=15
 TimeoutStopSec=10
 KillMode=control-group
+# Every pending request holds a socket; the default 1024 can run out.
+LimitNOFILE=65536
 Environment=ICLOUD_LOG_PATH=%h/.local/state/icloud-linux/icloud.log
 
 [Install]
@@ -763,6 +765,7 @@ mod tests {
         assert!(unit.contains("ExecStopPost=-\"/usr/bin/fusermount3\" -uz"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(unit.contains("WantedBy=default.target"));
+        assert!(unit.contains("LimitNOFILE=65536"));
         assert!(unit.contains("ICLOUD_LOG_PATH=%h/.local/state/icloud-linux/icloud.log"));
     }
 

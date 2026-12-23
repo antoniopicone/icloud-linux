@@ -61,6 +61,19 @@ use sync_util::{DelayQueue, DownloadLimiter, DownloadPriority, KeyedLocks, Signa
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 /// Background warm-up never takes more than one slot and yields to user opens.
 const MAX_BACKGROUND_DOWNLOADS: usize = 1;
+/// How many folders may be listed again at once in the background. A program
+/// walking the whole drive asks for thousands, and each request holds a socket.
+const MAX_RELIST_WORKERS: usize = 4;
+
+/// The background listing queue and the threads serving it.
+#[derive(Debug, Default)]
+struct Relists {
+    /// Served newest first: what was just opened is what is being looked at.
+    queue: Vec<IcPath>,
+    /// Queued or being listed, so a folder is never asked for twice.
+    pending: HashSet<IcPath>,
+    workers: usize,
+}
 
 /// How a value appears in a `sync …` log line.
 pub(crate) trait Field {
@@ -179,8 +192,8 @@ struct Inner {
     attempts: Mutex<HashMap<IcPath, u32>>,
     /// Folders whose last listing failed, when and why.
     listing_failures: Mutex<HashMap<IcPath, (Instant, String)>>,
-    /// Folders being listed again in the background.
-    revalidating: Mutex<HashSet<IcPath>>,
+    /// Folders waiting to be listed again in the background.
+    relists: Mutex<Relists>,
     planned: AtomicU64,
     completed: AtomicU64,
 
@@ -229,7 +242,7 @@ impl Engine {
                 scheduled: Mutex::new(HashSet::new()),
                 attempts: Mutex::new(HashMap::new()),
                 listing_failures: Mutex::new(HashMap::new()),
-                revalidating: Mutex::new(HashSet::new()),
+                relists: Mutex::default(),
                 planned: AtomicU64::new(0),
                 completed: AtomicU64::new(0),
                 stop: Signal::default(),

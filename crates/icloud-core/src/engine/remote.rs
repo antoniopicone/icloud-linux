@@ -152,22 +152,52 @@ impl Engine {
         if age < i64::try_from(inner.config.refresh_interval.as_secs()).unwrap_or(i64::MAX) {
             return Ok(());
         }
-        if !lock(&inner.revalidating).insert(path.clone()) {
-            return Ok(());
+        self.queue_relist(path);
+        Ok(())
+    }
+
+    /// List `path` again in the background, on one of a few worker threads that
+    /// are started when there is work and exit when there is none.
+    fn queue_relist(&self, path: &IcPath) {
+        let mut relists = lock(&self.inner.relists);
+        if !relists.pending.insert(path.clone()) {
+            return;
+        }
+        relists.queue.push(path.clone());
+        if relists.workers >= MAX_RELIST_WORKERS {
+            return;
         }
         let engine = self.clone();
-        let folder = path.clone();
-        let spawned = std::thread::Builder::new().name("icloud-relist".to_owned()).spawn(move || {
-            if let Err(err) = engine.list_directory(&folder, false) {
+        // The lock is still held, so the new thread cannot look at the count
+        // before it includes itself.
+        match std::thread::Builder::new().name("icloud-relist".to_owned()).spawn(move || engine.relist_worker()) {
+            Ok(_) => relists.workers += 1,
+            Err(err) => {
+                tracing::warn!("could not list {path} in the background: {err}");
+                if relists.workers == 0 {
+                    relists.queue.clear();
+                    relists.pending.clear();
+                }
+            }
+        }
+    }
+
+    fn relist_worker(&self) {
+        loop {
+            let folder = {
+                let mut relists = lock(&self.inner.relists);
+                let next = if self.is_stopped() { None } else { relists.queue.pop() };
+                let Some(folder) = next else {
+                    relists.workers -= 1;
+                    return;
+                };
+                folder
+            };
+            if let Err(err) = self.list_directory(&folder, false) {
                 tracing::debug!("could not list {folder} again: {err}");
             }
-            lock(&engine.inner.revalidating).remove(&folder);
-        });
-        if let Err(err) = spawned {
-            lock(&inner.revalidating).remove(path);
-            tracing::warn!("could not list {path} in the background: {err}");
+            lock(&self.inner.relists).pending.remove(&folder);
         }
-        Ok(())
     }
 
     /// Somebody used the folder `path`: keep it fresh in the background for a
@@ -1172,5 +1202,88 @@ mod tests {
             b"",
             "a local-only file is recreated empty rather than lost from the index"
         );
+    }
+
+    /// A drive that records how many listings are in flight at once.
+    struct SlowListing {
+        inner: std::sync::Arc<icloud_api::memory::MemoryDrive>,
+        /// (in flight now, most ever, finished)
+        seen: std::sync::Mutex<(usize, usize, usize)>,
+    }
+
+    impl Drive for SlowListing {
+        fn root(&self) -> icloud_api::Result<Node> {
+            self.inner.root()
+        }
+        fn node(&self, id: &str, share: Option<&serde_json::Value>) -> icloud_api::Result<Node> {
+            self.inner.node(id, share)
+        }
+        fn children(&self, folder: &Node) -> icloud_api::Result<Vec<Node>> {
+            {
+                let mut seen = lock(&self.seen);
+                seen.0 += 1;
+                seen.1 = seen.1.max(seen.0);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            let children = self.inner.children(folder);
+            let mut seen = lock(&self.seen);
+            seen.0 -= 1;
+            seen.2 += 1;
+            children
+        }
+        fn open(&self, file: &Node) -> icloud_api::Result<Box<dyn std::io::Read + Send>> {
+            self.inner.open(file)
+        }
+        fn upload(&self, parent: &Node, name: &str, source: std::fs::File, mtime: i64) -> icloud_api::Result<()> {
+            self.inner.upload(parent, name, source, mtime)
+        }
+        fn create_folder(&self, parent: &Node, name: &str) -> icloud_api::Result<()> {
+            self.inner.create_folder(parent, name)
+        }
+        fn delete(&self, node: &Node, mode: icloud_api::DeleteMode) -> icloud_api::Result<()> {
+            self.inner.delete(node, mode)
+        }
+        fn rename(&self, node: &Node, name: &str) -> icloud_api::Result<()> {
+            self.inner.rename(node, name)
+        }
+        fn move_to(&self, node: &Node, destination: &Node) -> icloud_api::Result<()> {
+            self.inner.move_to(node, destination)
+        }
+    }
+
+    #[test]
+    fn walking_many_stale_folders_lists_only_a_few_at_once() {
+        const FOLDERS: usize = 40;
+        let rig = Rig::new();
+        for n in 0..FOLDERS {
+            rig.drive.add_folder("/", &format!("d{n}"));
+        }
+        rig.engine.list_directory(&IcPath::root(), false).unwrap();
+        let folders: Vec<IcPath> = (0..FOLDERS).map(|n| Rig::path(&format!("/d{n}"))).collect();
+        for folder in &folders {
+            rig.engine.list_directory(folder, false).unwrap();
+        }
+
+        let slow = std::sync::Arc::new(SlowListing { inner: rig.drive.clone(), seen: std::sync::Mutex::default() });
+        // A zero interval makes every listing stale.
+        let engine = Engine::new(
+            slow.clone(),
+            rig.engine.inner.mirror.clone(),
+            rig.engine.inner.state.clone(),
+            SyncPolicy::unrestricted(),
+            EngineConfig { auto_sync: false, refresh_interval: Duration::ZERO, ..EngineConfig::default() },
+        );
+        for folder in &folders {
+            engine.open_directory(folder).unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while lock(&engine.inner.relists).workers > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (in_flight, most, finished) = *lock(&slow.seen);
+        assert_eq!((in_flight, finished), (0, FOLDERS), "every folder is listed again in the end");
+        assert!(most <= MAX_RELIST_WORKERS, "{most} listings at once");
+        assert!(lock(&engine.inner.relists).pending.is_empty());
     }
 }
